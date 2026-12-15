@@ -1,0 +1,131 @@
+name: Python Unit Tests
+
+on:
+  workflow_call:
+    inputs:
+      python_version:
+        description: "Python version"
+        required: false
+        default: "3.12"
+        type: string
+      use_uv:
+        description: 'Use uv to install dependencies'
+        required: false
+        default: false
+        type: boolean
+      aws_region:
+        description: 'AWS Region for deployment'
+        required: false
+        default: 'eu-west-1'
+        type: string
+      use_codeartifact:
+        description: 'Use CodeArtifact to install dependencies'
+        required: false
+        default: false
+        type: boolean
+      codeartifact_domain:
+        description: 'CodeArtifact domain'
+        required: false
+        default: 'sokin-config-obs'
+        type: string
+      codeartifact_repository:
+        description: 'CodeArtifact repository'
+        required: false
+        default: 'sokin-config-obs'
+        type: string
+      codeartifact_account_id:
+        description: 'CodeArtifact account ID'
+        required: false
+        default: '542711725525'
+        type: string
+      database_port:
+        description: 'Host port to bind the test database'
+        required: false
+        default: 5432
+        type: number
+
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_db
+        ports:
+          - '${{ inputs.database_port }}:5432'
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ inputs.python_version }}
+
+#      - name: Configure AWS credentials
+#        if: inputs.use_codeartifact
+#        uses: aws-actions/configure-aws-credentials@v6
+#        with:
+#          aws-region: ${{ inputs.aws_region }}
+#          role-to-assume: "arn:aws:iam::${{ fromJson(vars.AWS_ACCOUNTS)['common'] }}:role/codeartifact-ro-oidc"
+#          role-duration-seconds: 1800
+
+#      - name: Get CodeArtifact token
+#        if: inputs.use_codeartifact && inputs.use_uv
+#        id: get-codeartifact-token
+#        run: |
+#          CODEARTIFACT_TOKEN=$(aws codeartifact get-authorization-token \
+#            --domain ${{ inputs.codeartifact_domain }} \
+#            --domain-owner ${{ inputs.codeartifact_account_id }} \
+#            --region ${{ inputs.aws_region }} \
+#            --query authorizationToken \
+#            --output text)
+#          echo "::add-mask::$CODEARTIFACT_TOKEN"
+#          echo "token=$CODEARTIFACT_TOKEN" >> $GITHUB_OUTPUT
+#        shell: bash
+
+#      - name: Login to CodeArtifact
+#        if: inputs.use_codeartifact && !inputs.use_uv
+#        run: |
+#          aws codeartifact login --tool pip --repository ${{ inputs.codeartifact_repository }} --domain ${{ inputs.codeartifact_domain }} --domain-owner ${{ inputs.codeartifact_account_id }} --region ${{ inputs.aws_region }}
+
+#      - name: Install dependencies (with uv)
+#        if: inputs.use_uv
+#        env:
+#          UV_INDEX_CODEARTIFACT_USERNAME: "aws"
+#          UV_INDEX_CODEARTIFACT_PASSWORD: ${{ steps.get-codeartifact-token.outputs.token }}
+#        run: |
+#          echo "::add-mask::$UV_INDEX_CODEARTIFACT_PASSWORD"
+#          pip install uv
+#          uv sync --locked --all-extras
+#          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+#        shell: bash
+
+      - name: Install dependencies (with pip)
+        if: ${{ !inputs.use_uv }}
+        run: |
+          pip install -r requirements.txt --extra-index-url https://pypi.org/simple
+        shell: bash
+
+#      - name: Run migrations
+#        run: |
+#          make migrate-ci
+
+#      - name: Run tests
+#        run: |
+#          make test-ci
+
+      - name: Run testcases
+        id: run-tests
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:${{inputs.database_port}}/test_db
+        run: pytest
