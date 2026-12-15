@@ -1,0 +1,97 @@
+name: Python Checks
+
+on:
+  workflow_call:
+    inputs:
+      ruff_version:
+        description: "Optional explicit ruff version (e.g. \"0.14.9\"). Leave empty to let astral-sh/ruff-action resolve the version itself: first from `version_file` if set, otherwise auto-discovered from the repo's pyproject.toml, otherwise latest."
+        type: string
+        required: false
+        default: ""
+      version_file:
+        description: "Optional path to a file that declares the ruff version (e.g. \"requirements-dev.txt\" or \"pyproject.toml\"). Useful for repos without a root pyproject.toml. Ignored if ruff_version is set."
+        type: string
+        required: false
+        default: ""
+      src:
+        description: "Optional explicit list of files/paths to lint. When empty, changed Python files from the PR diff are linted."
+        type: string
+        required: false
+        default: ""
+
+jobs:
+  ruff-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Determine changed Python files
+        id: changed
+        shell: bash
+        run: |
+          # Determine commit range based on event type
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA=$(jq --raw-output .pull_request.base.sha "$GITHUB_EVENT_PATH")
+            HEAD_SHA=$(jq --raw-output .pull_request.head.sha "$GITHUB_EVENT_PATH")
+            CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            BASE_SHA=$(jq --raw-output .merge_group.base_sha "$GITHUB_EVENT_PATH")
+            HEAD_SHA=$(jq --raw-output .merge_group.head_sha "$GITHUB_EVENT_PATH")
+            CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)
+          else
+            CHANGED=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} 2>/dev/null)
+          fi
+
+          # Fallback to all Python files if no diff was found
+          if [ -z "$CHANGED" ]; then
+            CHANGED=$(find . -type f -name "*.py")
+          fi
+
+          # Filter out deleted files and sanitize
+          CHANGED=$(echo "$CHANGED" | while read -r file; do
+            if [ -f "$file" ]; then
+              echo "$file"
+            fi
+          done | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -E '^[^[:space:]]+\.py$' | grep -v '^alembic/' || true)
+          
+          echo "Found Python files:"
+          echo "$CHANGED"
+          
+          # Convert newline-separated list into a space-separated list
+          FILES=$(echo "$CHANGED" | tr '\n' ' ' | sed 's/ *$//')
+          
+          echo "files<<EOF" >> $GITHUB_OUTPUT
+          echo "$FILES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Run Ruff Linter on changed files
+        if: steps.changed.outputs.files != ''
+        uses: astral-sh/ruff-action@v4.0.0
+        with:
+          version: ${{ inputs.ruff_version }}
+          version-file: ${{ inputs.version_file }}
+
+#          What it does:
+#
+#          ruff check — run lint rules (bugs / style issues), not formatting
+#          --config ruff.toml — use that config (select, ignore, line-length, etc.)
+#          <files> — only those paths (changed files, or src if the caller set it)
+#
+#
+#
+#
+#          Formatting VS Lint rules
+#
+#          Formatting (ruff format / format --check)
+#          How the code looks: spaces, line breaks, quotes, wrapping.
+#          Doesn’t care if the logic is wrong.
+#
+#          Lint rules (ruff check)
+#          Whether the code has problems: unused imports, undefined names, bad patterns, import order (if enabled).
+#          Doesn’t rewrite layout the same way the formatter does.
+
+          args: "check --config ruff.toml ${{ inputs.src || steps.changed.outputs.files }}"
+
