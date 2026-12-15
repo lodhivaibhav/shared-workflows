@@ -32,7 +32,7 @@ jobs:
 #          --config ruff.toml — use that config (line length, exclude, format settings, etc.)
 #
 #
-#          
+#
 #          Formatting VS Lint rules
 #
 #          Formatting (ruff format / format --check)

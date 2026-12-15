@@ -2,8 +2,6 @@
 <project version="4">
   <component name="ChangeListManager">
     <list default="true" id="1dfb168b-c22b-489f-91d8-95993cad9a53" name="Changes" comment="">
-      <change afterPath="$PROJECT_DIR$/.github/workflows/python-checks.yaml" afterDir="false" />
-      <change afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.github/workflows/python-linter.yaml" beforeDir="false" afterPath="$PROJECT_DIR$/.github/workflows/python-linter.yaml" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
