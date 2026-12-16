@@ -1,0 +1,147 @@
+name: Python OpenAPI Generate
+
+# Generates a Python service's native OpenAPI 3.1 spec and uploads it as an
+# artifact for downstream consumers (e.g. openapi-cloudflare.yaml).
+#
+# uv callers (use_uv: true) must commit a uv.lock (for `uv sync --locked`) and,
+# for CodeArtifact, declare a `[[tool.uv.index]]` named `codeartifact` in
+# pyproject.toml so the UV_INDEX_CODEARTIFACT_* credentials apply.
+#
+# The caller MUST grant:
+#   permissions:
+#     id-token: write
+#     contents: read
+
+on:
+  workflow_call:
+    inputs:
+      generate_command:
+        description: "Command that writes the native OpenAPI 3.1 spec to `spec_path`. Runs after dependencies are installed."
+        required: true
+        type: string
+      artifact_name:
+        description: "Name of the uploaded artifact containing the generated spec."
+        required: true
+        type: string
+      spec_path:
+        description: "Path the generate command writes the native 3.1 spec to (also the artifact contents)."
+        required: false
+        default: "openapi.json"
+        type: string
+      python_version:
+        description: "Python version"
+        required: false
+        default: "3.12"
+        type: string
+      use_uv:
+        description: "Use uv to install dependencies (otherwise pip)"
+        required: false
+        default: false
+        type: boolean
+      requirements_file:
+        description: "Requirements file used by the pip install path (ignored when use_uv is true)."
+        required: false
+        default: "requirements.txt"
+        type: string
+      aws_region:
+        description: "AWS region"
+        required: false
+        default: "eu-west-1"
+        type: string
+      use_codeartifact:
+        description: "Use CodeArtifact to install dependencies"
+        required: false
+        default: false
+        type: boolean
+      codeartifact_domain:
+        description: "CodeArtifact domain"
+        required: false
+        default: "sokin-config-obs"
+        type: string
+      codeartifact_repository:
+        description: "CodeArtifact repository"
+        required: false
+        default: "sokin-config-obs"
+        type: string
+
+# Least-privilege cap for this job.
+permissions:
+  id-token: write # request the OIDC JWT for AWS auth
+  contents: read # actions/checkout
+
+jobs:
+  generate-openapi:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ inputs.python_version }}
+
+#      - name: Configure AWS credentials
+#        if: inputs.use_codeartifact
+#        uses: aws-actions/configure-aws-credentials@v6
+#        with:
+#          aws-region: ${{ inputs.aws_region }}
+#          role-to-assume: "arn:aws:iam::${{ fromJson(vars.AWS_ACCOUNTS)['common'] }}:role/codeartifact-ro-oidc"
+#          role-duration-seconds: 1800
+#
+#      - name: Get CodeArtifact token
+#        if: inputs.use_codeartifact && inputs.use_uv
+#        id: get-codeartifact-token
+#        run: |
+#          CODEARTIFACT_TOKEN=$(aws codeartifact get-authorization-token \
+#            --domain ${{ inputs.codeartifact_domain }} \
+#            --domain-owner ${{ fromJson(vars.AWS_ACCOUNTS)['common'] }} \
+#            --region ${{ inputs.aws_region }} \
+#            --query authorizationToken \
+#            --output text)
+#          echo "::add-mask::$CODEARTIFACT_TOKEN"
+#          echo "token=$CODEARTIFACT_TOKEN" >> $GITHUB_OUTPUT
+#        shell: bash
+#
+#      - name: Login to CodeArtifact (pip)
+#        if: inputs.use_codeartifact && !inputs.use_uv
+#        run: |
+#          aws codeartifact login --tool pip --repository ${{ inputs.codeartifact_repository }} --domain ${{ inputs.codeartifact_domain }} --domain-owner ${{ fromJson(vars.AWS_ACCOUNTS)['common'] }} --region ${{ inputs.aws_region }}
+#
+#      - name: Install uv
+#        if: inputs.use_uv
+#        uses: astral-sh/setup-uv@v8.1.0
+#
+#      - name: Install dependencies (with uv)
+#        if: inputs.use_uv
+#        env:
+#          UV_INDEX_CODEARTIFACT_USERNAME: "aws"
+#          UV_INDEX_CODEARTIFACT_PASSWORD: ${{ steps.get-codeartifact-token.outputs.token }}
+#        run: |
+#          if [ -n "$UV_INDEX_CODEARTIFACT_PASSWORD" ]; then
+#            echo "::add-mask::$UV_INDEX_CODEARTIFACT_PASSWORD"
+#          fi
+#          uv sync --locked --all-extras
+#          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+#        shell: bash
+
+      - name: Install dependencies (with pip)
+        if: ${{ !inputs.use_uv }}
+        run: |
+          pip install -r ${{ inputs.requirements_file }} --extra-index-url https://pypi.org/simple
+        shell: bash
+
+      - name: Generate native OpenAPI 3.1 spec
+        # Passed via env (not inlined) so the caller string is never spliced
+        # into the workflow text; bash -c runs it as a normal shell command.
+        env:
+          GENERATE_COMMAND: ${{ inputs.generate_command }}
+        run: bash -c "$GENERATE_COMMAND"
+        shell: bash
+
+      - name: Upload native OpenAPI 3.1 spec
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ inputs.spec_path }}
+          if-no-files-found: error
