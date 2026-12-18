@@ -357,10 +357,12 @@ jobs:
         run: |
           echo "image_uri=${{ steps.login-ecr.outputs.registry }}/dev/github-actions:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
 
+
+
       # STEP 17: publish the ACR image URI, only when Azure push happened.
-      - name: Set output ACR image URI
-        if: ${{ !inputs.dry_run && inputs.azure }}
-        id: set-acr-output
-        shell: bash
-        run: |
-          echo "acr_image_uri=${{ inputs.acr_registry }}.azurecr.io/${{ github.event.repository.name }}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+#      - name: Set output ACR image URI
+#        if: ${{ !inputs.dry_run && inputs.azure }}
+#        id: set-acr-output
+#        shell: bash
+#        run: |
+#          echo "acr_image_uri=${{ inputs.acr_registry }}.azurecr.io/${{ github.event.repository.name }}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
