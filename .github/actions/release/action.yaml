@@ -32,8 +32,8 @@ inputs:
   dry_run:
     description: 'Dry run the release'
     required: false
-    # here i have made changes and made it as true
-    default: 'true'
+    
+    default: 'false'
   # release_type: how the version number is chosen.
   # Only 'incremental' (v1 -> v2 -> v3) is supported right now.
   release_type:
