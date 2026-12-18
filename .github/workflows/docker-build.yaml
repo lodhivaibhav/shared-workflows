@@ -1,0 +1,362 @@
+# =============================================================================
+# Reusable Docker Build & Push to ECR/ACR
+# -----------------------------------------------------------------------------
+# What this file does:
+#   Builds ONE Docker image from the caller's repo and pushes it to
+#   Amazon ECR (AWS). Optionally also pushes the same image to Azure ACR.
+#
+#   In the Sokin pipeline this runs once per Dockerfile (main API, Cognito
+#   triggers, workers, migrations). Each image is a Lambda container image.
+#   Later deploy jobs pull that image by tag, e.g. my-service:v57-main.
+#
+# How a caller uses it:
+#   build-image:
+#     uses: OWNER/shared-workflows/.github/workflows/docker-build.yaml@v3
+#     secrets: inherit          # needed: this workflow reads caller secrets
+#     with:
+#       dockerfile: Dockerfile
+#       image_tag: v57-main
+#
+# Caller must grant:
+#   permissions:
+#     id-token: write           # OIDC login to AWS / Azure
+#     contents: read
+#
+# dry_run: true  -> build only, do not push
+# dry_run: false -> build AND push (default)
+# =============================================================================
+
+name: Reusable Docker Build & Push to ECR/ACR
+
+# -----------------------------------------------------------------------------
+# workflow_call: this file is not triggered by push/PR itself.
+# Another repo's workflow calls it and passes inputs below.
+# -----------------------------------------------------------------------------
+on:
+  workflow_call:
+    inputs:
+      # Which Dockerfile to build. Required. Caller passes e.g. "Dockerfile".
+      dockerfile:
+        description: Path to the Dockerfile
+        required: true
+        type: string
+      # Tag written on the image, e.g. "v57-main". Required.
+      image_tag:
+        description: Tag for the Docker image
+        required: true
+        type: string
+      # If true, fetch a CodeArtifact token so the Docker build can install
+      # private Python packages.
+      use_codeartifact:
+        description: 'Use CodeArtifact to install dependencies'
+        required: false
+        default: false
+        type: boolean
+      # CodeArtifact domain that holds the private Python packages.
+      python-codeartifact_domain:
+        description: 'CodeArtifact domain'
+        required: false
+        default: 'sokin-config-obs'
+        type: string
+      # AWS region for ECR, CodeArtifact and the OIDC role.
+      aws_region:
+        description: 'AWS Region'
+        required: false
+        default: 'eu-west-1'
+        type: string
+      # If true, generate requirements.txt from uv.lock before the build.
+      use_uv:
+        description: 'Use uv to generate requirements.txt'
+        required: false
+        default: false
+        type: boolean
+      # CPU architecture of the image. Allowed values are checked later.
+      build_arch:
+        description: 'Docker Build Architecture (linux/amd64, linux/arm64, or linux/amd64,linux/arm64)'
+        required: false
+        default: 'linux/amd64'
+        type: string
+      # If true, log in to the WizOS registry (used when the Dockerfile
+      # pulls a WizOS base image).
+      use_wizos_registry:
+        description: 'Use WizOS container registry'
+        required: false
+        default: false
+        type: boolean
+      wizos_registry:
+        description: 'WizOS container registry URL'
+        required: false
+        default: 'registry.os.wiz.io'
+        type: string
+      # If true, also log in to Azure and push the image to ACR.
+      azure:
+        description: "Authenticate to Azure and push to ACR"
+        required: false
+        default: false
+        type: boolean
+      # Non-prod Azure registry name, without ".azurecr.io".
+      acr_registry:
+        description: Azure Container Registry name (without .azurecr.io). Used only if azure=true.
+        required: false
+        default: 'crsokinnonuan001'
+        type: string
+      # Prod Azure registry. The same image is pushed here too when azure=true.
+      acr_registry_prod:
+        description: >-
+          Prod Azure Container Registry name (without .azurecr.io). The same image is pushed
+          here as well as to acr_registry. Used only if azure=true.
+        required: false
+        default: 'crsokinprduan001'
+        type: string
+      # true = build the image but do not push it.
+      # Registry logins still happen so private base images can be pulled.
+      dry_run:
+        description: "Build only; authenticate to registries for base image pulls but do not push to ECR/ACR"
+        required: false
+        default: false
+        type: boolean
+
+    # Values the caller can read after this workflow finishes.
+    outputs:
+      # Full ECR image URI, e.g. 123.dkr.ecr.eu-west-1.amazonaws.com/my-service:v57-main
+      image_uri:
+        description: The URI of the built Docker image
+        value: ${{ jobs.build.outputs.image_uri }}
+      # ACR URI. Empty when azure=false.
+      acr_image_uri:
+        description: The URI of the built Docker image in ACR (empty if azure=false)
+        value: ${{ jobs.build.outputs.acr_image_uri }}
+
+# Shared regex used by the "Validate build_arch input" step.
+env:
+  VALID_BUILD_ARCH_REGEX: "^(linux/amd64|linux/arm64|linux/amd64,linux/arm64)$"
+
+jobs:
+  build:
+    # ARM-only builds need an ARM runner. Everything else uses a normal runner.
+    runs-on: ${{ (inputs.build_arch == 'linux/arm64' && 'ubuntu-24.04-arm') || 'ubuntu-latest' }}
+
+    # id-token: write  -> lets this job request an OIDC token for AWS/Azure login
+    # contents: read   -> lets actions/checkout read the repo
+    permissions:
+      id-token: write
+      contents: read
+
+    # Job outputs, mapped up to the workflow outputs declared above.
+    outputs:
+      image_uri: ${{ steps.set-output.outputs.image_uri }}
+      acr_image_uri: ${{ steps.set-acr-output.outputs.acr_image_uri }}
+
+    steps:
+      # STEP 1: download the CALLER's repository (the app being built),
+      # not this shared-workflows repo.
+      - uses: actions/checkout@v6
+
+
+
+      # STEP 2: create a short-lived GitHub App token.
+      # Skipped on dry_run, or when the commit message contains [skip-slo].
+      # The token lets the next step read Dependabot alerts.
+      # Needs the caller secret DEPENDABOT_SLO_APP_PRIVATE_KEY
+      # (that is why the caller uses secrets: inherit).
+#      - name: Generate GitHub App token for Dependabot access
+#        if: ${{ !inputs.dry_run && !contains(github.event.head_commit.message, '[skip-slo]') }} # so it doesn't use a token when skipping
+#        id: dependabot-token
+#        uses: actions/create-github-app-token@v3
+#        with:
+#          client-id: ${{ vars.DEPENDABOT_SLO_APP_ID }}
+#          private-key: ${{ secrets.DEPENDABOT_SLO_APP_PRIVATE_KEY }}
+
+
+
+      # STEP 3: fail the build if Dependabot alerts are past their deadline.
+      # Points at the Sokin shared action. For your own repo this path must
+      # exist, or the step fails.
+#      - name: Dependabot SLO Check
+#        if: ${{ !inputs.dry_run && !contains(github.event.head_commit.message, '[skip-slo]') }}
+#        uses: platacapital/sokin-shared-workflows/.github/actions/dependabot-slo-check@v3
+#        with:
+#          github_token: ${{ steps.dependabot-token.outputs.token }}
+
+
+
+      # STEP 4: reject any build_arch that is not amd64, arm64, or both.
+#      - name: Validate build_arch input
+#        run: |
+#          arch="${{ inputs.build_arch }}"
+#          if [[ ! "$arch" =~ $VALID_BUILD_ARCH_REGEX ]]; then
+#            echo "::error::build_arch must match: $VALID_BUILD_ARCH_REGEX. Got: $arch"
+#            exit 1
+#          fi
+#          echo "Valid build_arch: $arch"
+#        shell: bash
+
+
+
+      # STEP 5: log in to AWS without long-lived keys.
+      # Assumes an IAM role named "<caller-repo-name>-oidc-ecr"
+      # in the account stored in the repo variable AWS_ACCOUNTS.common.
+      - name: Get AWS permissions
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # this is the arn of the ROLE
+          role-to-assume: arn:aws:iam::014288922421:role/GitHub-Connect-ECS
+          aws-region: ap-south-1
+
+
+
+      # STEP 6: docker login to Amazon ECR.
+      # login-ecr.outputs.registry is the registry host used in the image tag.
+
+      #      ECR login
+      #      ---------
+      #      AWS login  = runner can call AWS APIs
+      #      ECR login  = docker can push images
+      #
+      #      Docker does not understand IAM roles. It needs a username and password.
+      #      amazon-ecr-login gets a short-lived ECR password and runs docker login.
+      #
+      #      - name: Login to Amazon ECR
+      #        id: login-ecr
+      #        uses: aws-actions/amazon-ecr-login@v2
+      #
+      #      id saves the registry host:
+      #        steps.login-ecr.outputs.registry
+      #        = 014288922421.dkr.ecr.<region>.amazonaws.com
+      #
+      #      Image name:
+      #        <registry>/prac-github-actions:v1-main
+      #
+      #      Region of AWS login must match the ECR repo region.
+      #      ECR repo name must match the GitHub repo name.
+      #      Without this step, docker push fails with an auth error.
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+
+
+      # STEP 7: optional login to WizOS, only if use_wizos_registry is true.
+      # Uses caller secrets WIZOS_REGISTRY_USERNAME and WIZOS_REGISTRY_ACCESS_TOKEN.
+#      - name: Login to WizOS registry
+#        if: inputs.use_wizos_registry
+#        uses: docker/login-action@v4
+#        with:
+#          registry: ${{ inputs.wizos_registry }}
+#          username: ${{ secrets.WIZOS_REGISTRY_USERNAME }}
+#          password: ${{ secrets.WIZOS_REGISTRY_ACCESS_TOKEN }}
+
+
+
+      # STEP 8: optional Azure login via OIDC, only if azure is true.
+#      - name: Login to Azure via OIDC
+#        if: inputs.azure
+#        uses: azure/login@v2
+#        with:
+#          client-id: ${{ vars.AZURE_CLIENT_ID }}
+#          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+#          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+
+
+      # STEP 9: docker login to both Azure registries (non-prod and prod).
+#      - name: Login to ACR
+#        if: inputs.azure
+#        run: |
+#          az acr login --name "${{ inputs.acr_registry }}"
+#          az acr login --name "${{ inputs.acr_registry_prod }}"
+#        shell: bash
+
+
+
+      # STEP 10: get a short-lived CodeArtifact token, only if use_codeartifact.
+      # The token is masked in logs, then passed into the Docker build as a secret.
+#      - name: Get CodeArtifact token
+#        if: inputs.use_codeartifact
+#        id: get-codeartifact-token
+#        run: |
+#          CODEARTIFACT_TOKEN=$(aws codeartifact get-authorization-token \
+#            --domain ${{ inputs.python-codeartifact_domain }} \
+#            --domain-owner ${{ fromJson(vars.AWS_ACCOUNTS).common }} \
+#            --region ${{ inputs.aws_region }} \
+#            --query authorizationToken \
+#            --output text)
+#          echo "::add-mask::$CODEARTIFACT_TOKEN"
+#          echo "token=$CODEARTIFACT_TOKEN" >> $GITHUB_OUTPUT
+#        shell: bash
+
+
+
+      # STEP 11: install uv, only if use_uv is true.
+#      - name: Install uv
+#        if: inputs.use_uv
+#        uses: astral-sh/setup-uv@v8.1.0
+
+
+
+      # STEP 12: write requirements.txt from the uv lockfile.
+      # Removes the local project line ("." ) so Docker can install from the file.
+      - name: Generate requirements.txt
+        if: inputs.use_uv
+        env:
+          UV_INDEX_CODEARTIFACT_USERNAME: "aws"
+          UV_INDEX_CODEARTIFACT_PASSWORD: ${{ steps.get-codeartifact-token.outputs.token }}
+        run: |
+          echo "::add-mask::$UV_INDEX_CODEARTIFACT_PASSWORD"
+          uv export --no-dev --no-editable -o requirements.txt
+          sed -i '/^\.$/d' requirements.txt
+        shell: bash
+
+      # STEP 13: multi-arch builds (amd64 AND arm64) need QEMU emulation.
+      # Skipped for a single architecture.
+      - name: Set up QEMU
+        if: contains(inputs.build_arch, ',')
+        uses: docker/setup-qemu-action@v4
+
+      # STEP 14: Buildx is the Docker builder that can produce multi-arch images.
+      - name: Set up Docker Buildx
+        if: contains(inputs.build_arch, ',')
+        uses: docker/setup-buildx-action@v4
+
+      # STEP 15: the actual build.
+      #   context: .              build from the repo root
+      #   file:                   the Dockerfile from the caller
+      #   push: !dry_run          push only on a real run
+      #   secrets:                pass the CodeArtifact token into the build
+      #                           without baking it into the image
+      #   platforms:              amd64, arm64, or both
+      #   tags:                   ECR tag always; ACR tags only if azure=true
+      - name: ${{ inputs.dry_run && 'Build Docker image (dry run)' || 'Build and push Docker image' }}
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          push: ${{ !inputs.dry_run }}
+          secrets: |
+            codeartifact_token=${{ steps.get-codeartifact-token.outputs.token }}
+          platforms: ${{ inputs.build_arch }}
+          provenance: false
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ github.event.repository.name }}:${{ inputs.image_tag }}
+            ${{ inputs.azure && format('{0}.azurecr.io/{1}:{2}', inputs.acr_registry, github.event.repository.name, inputs.image_tag) || '' }}
+            ${{ inputs.azure && format('{0}.azurecr.io/{1}:{2}', inputs.acr_registry_prod, github.event.repository.name, inputs.image_tag) || '' }}
+
+      # STEP 16: publish the ECR image URI as a job output, so later jobs
+      # (deploy) know exactly which image was built. Skipped on dry_run.
+      - name: Set output image URI
+        if: ${{ !inputs.dry_run }}
+        id: set-output
+        shell: bash
+        run: |
+          echo "image_uri=${{ steps.login-ecr.outputs.registry }}/${{ github.event.repository.name }}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+
+      # STEP 17: publish the ACR image URI, only when Azure push happened.
+      - name: Set output ACR image URI
+        if: ${{ !inputs.dry_run && inputs.azure }}
+        id: set-acr-output
+        shell: bash
+        run: |
+          echo "acr_image_uri=${{ inputs.acr_registry }}.azurecr.io/${{ github.event.repository.name }}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
