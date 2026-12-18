@@ -297,27 +297,33 @@ jobs:
 
       # STEP 12: write requirements.txt from the uv lockfile.
       # Removes the local project line ("." ) so Docker can install from the file.
-      - name: Generate requirements.txt
-        if: inputs.use_uv
-        env:
-          UV_INDEX_CODEARTIFACT_USERNAME: "aws"
-          UV_INDEX_CODEARTIFACT_PASSWORD: ${{ steps.get-codeartifact-token.outputs.token }}
-        run: |
-          echo "::add-mask::$UV_INDEX_CODEARTIFACT_PASSWORD"
-          uv export --no-dev --no-editable -o requirements.txt
-          sed -i '/^\.$/d' requirements.txt
-        shell: bash
+#      - name: Generate requirements.txt
+#        if: inputs.use_uv
+#        env:
+#          UV_INDEX_CODEARTIFACT_USERNAME: "aws"
+#          UV_INDEX_CODEARTIFACT_PASSWORD: ${{ steps.get-codeartifact-token.outputs.token }}
+#        run: |
+#          echo "::add-mask::$UV_INDEX_CODEARTIFACT_PASSWORD"
+#          uv export --no-dev --no-editable -o requirements.txt
+#          sed -i '/^\.$/d' requirements.txt
+#        shell: bash
+
+
 
       # STEP 13: multi-arch builds (amd64 AND arm64) need QEMU emulation.
       # Skipped for a single architecture.
-      - name: Set up QEMU
-        if: contains(inputs.build_arch, ',')
-        uses: docker/setup-qemu-action@v4
+#      - name: Set up QEMU
+#        if: contains(inputs.build_arch, ',')
+#        uses: docker/setup-qemu-action@v4
+
+
 
       # STEP 14: Buildx is the Docker builder that can produce multi-arch images.
-      - name: Set up Docker Buildx
-        if: contains(inputs.build_arch, ',')
-        uses: docker/setup-buildx-action@v4
+#      - name: Set up Docker Buildx
+#        if: contains(inputs.build_arch, ',')
+#        uses: docker/setup-buildx-action@v4
+
+
 
       # STEP 15: the actual build.
       #   context: .              build from the repo root
@@ -335,14 +341,12 @@ jobs:
           context: .
           file: ${{ inputs.dockerfile }}
           push: ${{ !inputs.dry_run }}
-          secrets: |
-            codeartifact_token=${{ steps.get-codeartifact-token.outputs.token }}
           platforms: ${{ inputs.build_arch }}
           provenance: false
           tags: |
-            ${{ steps.login-ecr.outputs.registry }}/${{ github.event.repository.name }}:${{ inputs.image_tag }}
-            ${{ inputs.azure && format('{0}.azurecr.io/{1}:{2}', inputs.acr_registry, github.event.repository.name, inputs.image_tag) || '' }}
-            ${{ inputs.azure && format('{0}.azurecr.io/{1}:{2}', inputs.acr_registry_prod, github.event.repository.name, inputs.image_tag) || '' }}
+            ${{ steps.login-ecr.outputs.registry }}/dev/github-actions:${{ inputs.image_tag }}
+
+
 
       # STEP 16: publish the ECR image URI as a job output, so later jobs
       # (deploy) know exactly which image was built. Skipped on dry_run.
@@ -351,7 +355,7 @@ jobs:
         id: set-output
         shell: bash
         run: |
-          echo "image_uri=${{ steps.login-ecr.outputs.registry }}/${{ github.event.repository.name }}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          echo "image_uri=${{ steps.login-ecr.outputs.registry }}/dev/github-actions:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
 
       # STEP 17: publish the ACR image URI, only when Azure push happened.
       - name: Set output ACR image URI
