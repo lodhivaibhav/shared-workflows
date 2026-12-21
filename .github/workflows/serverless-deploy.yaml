@@ -12,7 +12,7 @@ on:
       aws_region:
         description: 'AWS Region for deployment'
         required: false
-        default: 'eu-west-1'
+        default: 'ap-south-1'
         type: string
       use_uv:
         description: 'Use uv to install dependencies'
@@ -64,66 +64,43 @@ jobs:
     name: Serverless Deploy
     runs-on: ubuntu-latest
     environment: ${{ inputs.stage }}
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v6
 
-#      - name: Generate GitHub App token for Dependabot access
-#        if: ${{ !contains(github.event.head_commit.message, '[skip-slo]') }} # so it doesn't use a token when skipping
-#        id: dependabot-token
-#        uses: actions/create-github-app-token@v3
-#        with:
-#          client-id: ${{ vars.DEPENDABOT_SLO_APP_ID }}
-#          private-key: ${{ secrets.DEPENDABOT_SLO_APP_PRIVATE_KEY }}
-#
-#      - name: Dependabot SLO Check
-#        if: ${{ !contains(github.event.head_commit.message, '[skip-slo]') }}
-#        uses: platacapital/sokin-shared-workflows/.github/actions/dependabot-slo-check@v3
-#        with:
-#          github_token: ${{ steps.dependabot-token.outputs.token }}
+      # Dependabot SLO is disabled for this practice repo.
 
       # To fail version check as soon as possible, we do the aws auth very early
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-region: ${{ inputs.aws_region }}
-          role-to-assume: "arn:aws:iam::${{ fromJson(vars.AWS_ACCOUNTS)[inputs.stage] }}:role/${{ github.event.repository.name }}-oidc-deploy"
+          role-to-assume: arn:aws:iam::014288922421:role/GitHub-Connect-ECS
           role-duration-seconds: 1800
 
-#      - name: Get CodeArtifact token
-#        if: inputs.use_codeartifact
-#        id: get-codeartifact-token
-#        run: |
-#          CODEARTIFACT_TOKEN=$(aws codeartifact get-authorization-token \
-#            --domain ${{ inputs.codeartifact_domain }} \
-#            --domain-owner ${{ inputs.codeartifact_account_id }} \
-#            --region ${{ inputs.aws_region }} \
-#            --query authorizationToken \
-#            --output text)
-#          echo "::add-mask::$CODEARTIFACT_TOKEN"
-#          echo "token=$CODEARTIFACT_TOKEN" >> $GITHUB_OUTPUT
-#        shell: bash
-
       - name: check if this version outdated
-        shell: bash {0}
+        shell: bash
         run: |
-          CURRENT_VERSION=$(aws ssm get-parameter --name "/DEPLOYED_APP_VERSION/${{ github.event.repository.name }}" --query "Parameter.Value" --output text || true)
+          set +e
+          CURRENT_VERSION=$(aws ssm get-parameter --name "/DEPLOYED_APP_VERSION/${{ github.event.repository.name }}" --query "Parameter.Value" --output text 2>/tmp/ssm-get.err)
           RETCODE=$?
-          case $RETCODE in
-            254)
+          set -e
+          if [ $RETCODE -ne 0 ]; then
+            if grep -q "ParameterNotFound" /tmp/ssm-get.err; then
               echo "Current version is not set. Setting the new one"
-              ;;
-            0)
-              LESSER_VERSION=$(printf "%s\n%s\n" "$CURRENT_VERSION" "${{ inputs.imageTag }}" | sort -V | head -n1)
-              if [ "$LESSER_VERSION" != "$CURRENT_VERSION" ]; then
-                echo "Current version ($CURRENT_VERSION) is greater than or equal to image tag (${{ inputs.imageTag }}). Refusing to deploy an older version."
-                exit 1
-              fi
-              ;;
-            *)
-              echo "Something went wrong with fetching the current version"
-              exit 1
-              ;;
-          esac
+              exit 0
+            fi
+            echo "Something went wrong with fetching the current version"
+            cat /tmp/ssm-get.err
+            exit 1
+          fi
+          LESSER_VERSION=$(printf "%s\n%s\n" "$CURRENT_VERSION" "${{ inputs.imageTag }}" | sort -V | head -n1)
+          if [ "$LESSER_VERSION" != "$CURRENT_VERSION" ]; then
+            echo "Current version ($CURRENT_VERSION) is greater than image tag (${{ inputs.imageTag }}). Refusing to deploy an older version."
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -159,45 +136,17 @@ jobs:
 
       - name: Install dependencies
         if: inputs.use_uv
-        env:
-          UV_INDEX_CODEARTIFACT_USERNAME: "aws"
-          UV_INDEX_CODEARTIFACT_PASSWORD: ${{ steps.get-codeartifact-token.outputs.token }}
         run: |
-          echo "::add-mask::$UV_INDEX_CODEARTIFACT_PASSWORD"
           uv export --no-dev --no-editable -o requirements.txt
           sed -i '/^\.$/d' requirements.txt
         shell: bash
 
-
-#      - name: Update migrations function
-#        if: inputs.run_migrations
-#        env:
-#          CODEARTIFACT_TOKEN: ${{ steps.get-codeartifact-token.outputs.token }}
-#        run: |
-#          echo "::add-mask::$CODEARTIFACT_TOKEN"
-#          NODE_ENV=${{ inputs.stage }} IMAGE_TAG=${{ inputs.imageTag }} npx serverless deploy --config "${{ inputs.config }}" -f "${{ inputs.migrate_function_name }}"
-#        shell: bash
-#
-#      - name: Run migrations
-#        if: inputs.run_migrations
-#        env:
-#          CODEARTIFACT_TOKEN: ${{ steps.get-codeartifact-token.outputs.token }}
-#        run: |
-#          echo "::add-mask::$CODEARTIFACT_TOKEN"
-#          OUTPUT=$(NODE_ENV=${{ inputs.stage }} npx serverless invoke --config "${{ inputs.config }}" -f "${{ inputs.migrate_function_name }}")
-#          echo "$OUTPUT"
-#          if [ "$OUTPUT" != "true" ]; then
-#            echo "Migration failed - Aborting deployment"
-#            exit 1
-#          fi
-#        shell: bash
+      # Migrations are disabled for this practice repo.
 
       - name: Deploy with Serverless
         env:
           AWS_SDK_LOAD_CONFIG: 1
-          CODEARTIFACT_TOKEN: ${{ steps.get-codeartifact-token.outputs.token }}
         run: |
-#         echo "::add-mask::$CODEARTIFACT_TOKEN"
           NODE_ENV=${{ inputs.stage }} IMAGE_TAG=${{ inputs.imageTag }} npx serverless deploy --config "${{ inputs.config }}" --verbose
         shell: bash
 
