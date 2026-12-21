@@ -109,6 +109,19 @@ jobs:
           cache: 'npm'
           cache-dependency-path: package.json
 
+      # serverless-python-requirements shells out to python3.11 for runtime python3.11.
+      # ubuntu-latest does not ship that binary, which caused: spawn python3.11 ENOENT
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Verify python3.11 is available
+        shell: bash
+        run: |
+          python3.11 --version
+          python3.11 -m pip --version
+
       - name: Cache serverless dependencies
         id: cache-dependencies
         uses: actions/cache@v5
