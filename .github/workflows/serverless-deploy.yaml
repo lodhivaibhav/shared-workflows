@@ -1,0 +1,207 @@
+on:
+  workflow_call:
+    inputs:
+      stage:
+        description: 'Deployment stage (dev/uat/prod)'
+        required: true
+        type: string
+      imageTag:
+        description: 'Image tag to deploy'
+        required: true
+        type: string
+      aws_region:
+        description: 'AWS Region for deployment'
+        required: false
+        default: 'eu-west-1'
+        type: string
+      use_uv:
+        description: 'Use uv to install dependencies'
+        required: false
+        default: false
+        type: boolean
+      run_migrations:
+        description: 'Run migrations'
+        required: false
+        default: false
+        type: boolean
+      migrate_function_name:
+        description: 'Name of the migrate function'
+        required: false
+        default: 'migrateFunction'
+        type: string
+      use_codeartifact:
+        description: 'Use CodeArtifact to install dependencies'
+        required: false
+        default: false
+        type: boolean
+      codeartifact_domain:
+        description: 'CodeArtifact domain'
+        required: false
+        default: 'sokin-config-obs'
+        type: string
+      codeartifact_repository:
+        description: 'CodeArtifact repository'
+        required: false
+        default: 'sokin-config-obs'
+        type: string
+      codeartifact_account_id:
+        description: 'CodeArtifact account ID'
+        required: false
+        default: '542711725525'
+        type: string
+      config:
+        description: 'Serverless config file to deploy'
+        required: false
+        default: 'serverless.yaml'
+        type: string
+      node_version:
+        description: 'Node.js version'
+        required: false
+        default: '22'
+        type: string
+jobs:
+  serverless-deploy:
+    name: Serverless Deploy
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.stage }}
+    steps:
+      - uses: actions/checkout@v6
+
+#      - name: Generate GitHub App token for Dependabot access
+#        if: ${{ !contains(github.event.head_commit.message, '[skip-slo]') }} # so it doesn't use a token when skipping
+#        id: dependabot-token
+#        uses: actions/create-github-app-token@v3
+#        with:
+#          client-id: ${{ vars.DEPENDABOT_SLO_APP_ID }}
+#          private-key: ${{ secrets.DEPENDABOT_SLO_APP_PRIVATE_KEY }}
+#
+#      - name: Dependabot SLO Check
+#        if: ${{ !contains(github.event.head_commit.message, '[skip-slo]') }}
+#        uses: platacapital/sokin-shared-workflows/.github/actions/dependabot-slo-check@v3
+#        with:
+#          github_token: ${{ steps.dependabot-token.outputs.token }}
+
+      # To fail version check as soon as possible, we do the aws auth very early
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-to-assume: "arn:aws:iam::${{ fromJson(vars.AWS_ACCOUNTS)[inputs.stage] }}:role/${{ github.event.repository.name }}-oidc-deploy"
+          role-duration-seconds: 1800
+
+#      - name: Get CodeArtifact token
+#        if: inputs.use_codeartifact
+#        id: get-codeartifact-token
+#        run: |
+#          CODEARTIFACT_TOKEN=$(aws codeartifact get-authorization-token \
+#            --domain ${{ inputs.codeartifact_domain }} \
+#            --domain-owner ${{ inputs.codeartifact_account_id }} \
+#            --region ${{ inputs.aws_region }} \
+#            --query authorizationToken \
+#            --output text)
+#          echo "::add-mask::$CODEARTIFACT_TOKEN"
+#          echo "token=$CODEARTIFACT_TOKEN" >> $GITHUB_OUTPUT
+#        shell: bash
+
+      - name: check if this version outdated
+        shell: bash {0}
+        run: |
+          CURRENT_VERSION=$(aws ssm get-parameter --name "/DEPLOYED_APP_VERSION/${{ github.event.repository.name }}" --query "Parameter.Value" --output text || true)
+          RETCODE=$?
+          case $RETCODE in
+            254)
+              echo "Current version is not set. Setting the new one"
+              ;;
+            0)
+              LESSER_VERSION=$(printf "%s\n%s\n" "$CURRENT_VERSION" "${{ inputs.imageTag }}" | sort -V | head -n1)
+              if [ "$LESSER_VERSION" != "$CURRENT_VERSION" ]; then
+                echo "Current version ($CURRENT_VERSION) is greater than or equal to image tag (${{ inputs.imageTag }}). Refusing to deploy an older version."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Something went wrong with fetching the current version"
+              exit 1
+              ;;
+          esac
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: 'npm'
+          cache-dependency-path: package.json
+
+      - name: Cache serverless dependencies
+        id: cache-dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            .serverless
+            node_modules
+            .requirements
+            .pythonRequirements
+            /home/runner/.cache/serverless-python-requirements/downloadCacheslspyc
+          key: ${{ runner.os }}-serverless-${{ inputs.stage }}-${{ inputs.config }}-${{ hashFiles('package.json', 'package-lock.json', 'requirements.txt', inputs.config) }}
+          restore-keys: |
+            ${{ runner.os }}-serverless-${{ inputs.stage }}-${{ inputs.config }}-
+            ${{ runner.os }}-serverless-${{ inputs.stage }}-
+            ${{ runner.os }}-serverless-
+
+      - name: Install Node.js dependencies
+        if: steps.cache-dependencies.outputs.cache-hit != 'true'
+        run: npm ci
+        shell: bash
+
+      - name: Install uv
+        if: inputs.use_uv
+        uses: astral-sh/setup-uv@v8.1.0
+
+      - name: Install dependencies
+        if: inputs.use_uv
+        env:
+          UV_INDEX_CODEARTIFACT_USERNAME: "aws"
+          UV_INDEX_CODEARTIFACT_PASSWORD: ${{ steps.get-codeartifact-token.outputs.token }}
+        run: |
+          echo "::add-mask::$UV_INDEX_CODEARTIFACT_PASSWORD"
+          uv export --no-dev --no-editable -o requirements.txt
+          sed -i '/^\.$/d' requirements.txt
+        shell: bash
+
+
+#      - name: Update migrations function
+#        if: inputs.run_migrations
+#        env:
+#          CODEARTIFACT_TOKEN: ${{ steps.get-codeartifact-token.outputs.token }}
+#        run: |
+#          echo "::add-mask::$CODEARTIFACT_TOKEN"
+#          NODE_ENV=${{ inputs.stage }} IMAGE_TAG=${{ inputs.imageTag }} npx serverless deploy --config "${{ inputs.config }}" -f "${{ inputs.migrate_function_name }}"
+#        shell: bash
+#
+#      - name: Run migrations
+#        if: inputs.run_migrations
+#        env:
+#          CODEARTIFACT_TOKEN: ${{ steps.get-codeartifact-token.outputs.token }}
+#        run: |
+#          echo "::add-mask::$CODEARTIFACT_TOKEN"
+#          OUTPUT=$(NODE_ENV=${{ inputs.stage }} npx serverless invoke --config "${{ inputs.config }}" -f "${{ inputs.migrate_function_name }}")
+#          echo "$OUTPUT"
+#          if [ "$OUTPUT" != "true" ]; then
+#            echo "Migration failed - Aborting deployment"
+#            exit 1
+#          fi
+#        shell: bash
+
+      - name: Deploy with Serverless
+        env:
+          AWS_SDK_LOAD_CONFIG: 1
+          CODEARTIFACT_TOKEN: ${{ steps.get-codeartifact-token.outputs.token }}
+        run: |
+#         echo "::add-mask::$CODEARTIFACT_TOKEN"
+          NODE_ENV=${{ inputs.stage }} IMAGE_TAG=${{ inputs.imageTag }} npx serverless deploy --config "${{ inputs.config }}" --verbose
+        shell: bash
+
+      - name: Update deployed app version
+        shell: bash
+        run: |
+          aws ssm put-parameter --name "/DEPLOYED_APP_VERSION/${{ github.event.repository.name }}" --value "${{ inputs.imageTag }}" --type String --overwrite
