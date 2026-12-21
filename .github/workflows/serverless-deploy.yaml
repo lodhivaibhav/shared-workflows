@@ -68,11 +68,15 @@ jobs:
       id-token: write
       contents: read
     steps:
+      # Why: later steps need the caller app files, especially serverless.yaml and src/.
+      # What: checks out the repository that called this reusable workflow.
       - uses: actions/checkout@v6
 
       # Dependabot SLO is disabled for this practice repo.
 
-      # To fail version check as soon as possible, we do the aws auth very early
+      # Why: version check, SSM, and serverless deploy all need AWS credentials.
+      # What: uses GitHub OIDC to assume GitHub-Connect-ECS and export temporary AWS keys.
+      # Note: environment:<stage> changes the OIDC subject, so the IAM trust policy must allow it.
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
@@ -80,6 +84,9 @@ jobs:
           role-to-assume: arn:aws:iam::014288922421:role/GitHub-Connect-ECS
           role-duration-seconds: 1800
 
+      # Why: an older imageTag must not overwrite a newer live deploy.
+      # What: reads /DEPLOYED_APP_VERSION/<repo> from SSM and compares it with imageTag.
+      # A missing parameter is allowed so the first deploy can continue.
       - name: check if this version outdated
         shell: bash
         run: |
@@ -102,6 +109,8 @@ jobs:
             exit 1
           fi
 
+      # Why: Serverless Framework is a Node.js CLI, so npm/npx must exist on the runner.
+      # What: installs the requested Node.js version and enables the npm cache.
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
@@ -109,19 +118,23 @@ jobs:
           cache: 'npm'
           cache-dependency-path: package.json
 
-      # serverless-python-requirements shells out to python3.11 for runtime python3.11.
-      # ubuntu-latest does not ship that binary, which caused: spawn python3.11 ENOENT
+      # Why: runtime python3.11 makes serverless-python-requirements spawn python3.11.
+      # What: installs Python 3.11 because ubuntu-latest does not provide that binary by default.
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
+      # Why: a missing python3.11 later fails deploy with spawn python3.11 ENOENT.
+      # What: prints the python3.11 and pip versions so the job fails here if setup did not work.
       - name: Verify python3.11 is available
         shell: bash
         run: |
           python3.11 --version
           python3.11 -m pip --version
 
+      # Why: reinstalling Serverless and Python packages on every run is slow.
+      # What: restores node_modules and Serverless/Python caches when the lockfiles match.
       - name: Cache serverless dependencies
         id: cache-dependencies
         uses: actions/cache@v5
@@ -138,15 +151,21 @@ jobs:
             ${{ runner.os }}-serverless-${{ inputs.stage }}-
             ${{ runner.os }}-serverless-
 
+      # Why: npx serverless deploy needs the Serverless packages from package.json.
+      # What: runs npm ci from package-lock.json. Skipped when the cache key was an exact hit.
       - name: Install Node.js dependencies
         if: steps.cache-dependencies.outputs.cache-hit != 'true'
         run: npm ci
         shell: bash
 
+      # Why: some callers generate requirements.txt with uv instead of committing it.
+      # What: installs uv only when the caller sets use_uv=true.
       - name: Install uv
         if: inputs.use_uv
         uses: astral-sh/setup-uv@v8.1.0
 
+      # Why: the Python requirements plugin needs a requirements file for the Lambda zip.
+      # What: exports non-dev deps to requirements.txt and removes the local project "." line.
       - name: Install dependencies
         if: inputs.use_uv
         run: |
@@ -156,6 +175,8 @@ jobs:
 
       # Migrations are disabled for this practice repo.
 
+      # Why: this is the step that actually publishes the Lambda and API to AWS.
+      # What: runs serverless deploy, which packages src/, generates CloudFormation, and updates the stack.
       - name: Deploy with Serverless
         env:
           AWS_SDK_LOAD_CONFIG: 1
@@ -163,6 +184,8 @@ jobs:
           NODE_ENV=${{ inputs.stage }} IMAGE_TAG=${{ inputs.imageTag }} npx serverless deploy --config "${{ inputs.config }}" --verbose
         shell: bash
 
+      # Why: the next run needs a stored version to refuse older deploys.
+      # What: writes imageTag to /DEPLOYED_APP_VERSION/<repo> in SSM Parameter Store.
       - name: Update deployed app version
         shell: bash
         run: |
