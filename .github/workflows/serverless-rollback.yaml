@@ -1,0 +1,88 @@
+on:
+  workflow_call:
+    inputs:
+      stage:
+        description: 'Deployment stage (dev/uat/prod)'
+        required: false
+        default: 'prod'
+        type: string
+      timestamp:
+        description: 'Timestamp of the deployment to revert to'
+        required: false
+        type: string
+      aws_region:
+        description: 'AWS Region for deployment'
+        required: false
+        default: 'eu-west-1'
+        type: string
+      node_version:
+        description: 'Node.js version'
+        required: false
+        default: '22'
+        type: string
+
+jobs:
+  serverless-rollback:
+    name: Serverless Rollback
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.stage }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-to-assume: "arn:aws:iam::${{ fromJson(vars.AWS_ACCOUNTS)[inputs.stage] }}:role/${{ github.event.repository.name }}-oidc-deploy"
+          role-duration-seconds: 1800
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: 'npm'
+          cache-dependency-path: package.json
+
+      - name: Cache serverless dependencies
+        id: cache-dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            .serverless
+            node_modules
+            .requirements
+            .pythonRequirements
+            /home/runner/.cache/serverless-python-requirements/downloadCacheslspyc
+          key: ${{ runner.os }}-serverless-${{ inputs.stage }}-${{ hashFiles('package.json', 'package-lock.json', 'requirements.txt', 'serverless.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-serverless-${{ inputs.stage }}-
+            ${{ runner.os }}-serverless-
+
+      - name: Install Node.js dependencies
+        if: steps.cache-dependencies.outputs.cache-hit != 'true'
+        run: npm ci
+        shell: bash
+
+      # Why: a bad deploy needs a way back to an earlier stack without rebuilding the app.
+      # What: uses Serverless to restore the CloudFormation stack for this stage from a
+      # deployment that is still stored in the S3 deployment bucket.
+      # NODE_ENV selects the stage. NODE_ENV=uat rolls back <service>-uat, not dev.
+      # With timestamp: finds that deploy folder in S3, reads its old
+      # compiled-cloudformation-template.json, and updates the live stack to it.
+      # For an image Lambda, the old template still points at the old ECR image tag,
+      # so that image must still exist in ECR.
+      # Get the timestamp from `npx serverless deploy list`. Serverless keeps the
+      # latest 5 deployments by default. Older timestamps cannot be restored.
+      # Without timestamp: Serverless 3 does not revert anything. It only prints
+      # the deploy list and asks for `sls rollback -t <timestamp>`.
+      # This step does not update /DEPLOYED_APP_VERSION/<repo> in SSM.
+      - name: Rollback with Serverless
+        env:
+          AWS_SDK_LOAD_CONFIG: 1
+        run: |
+          if [ -n "${{ inputs.timestamp }}" ]; then
+            NODE_ENV=${{ inputs.stage }} npx serverless rollback --timestamp ${{ inputs.timestamp }} --verbose
+          else
+            NODE_ENV=${{ inputs.stage }} npx serverless rollback --verbose
+          fi
+        shell: bash
